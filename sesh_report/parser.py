@@ -1,7 +1,10 @@
 """Read Nessus v2 exports incrementally without network lookups."""
 
+from collections import Counter
+from dataclasses import replace
 import fnmatch
 from datetime import date, datetime, timezone
+import hashlib
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -40,6 +43,12 @@ def parse_scan(path: Path, groups: dict[str, tuple[str, ...]]) -> Scan:
     def shared(value: str) -> str:
         return text_cache.setdefault(value, value)
 
+    # Some exports split one host's findings across several ReportHost entries. Per host, remember
+    # where it was first seen (report, host-property digest) and which findings it already holds.
+    origins: dict[str, tuple[int, bytes]] = {}
+    finding_keys: dict[str, set[tuple[str, str, str]]] = {}
+    merged: Counter[str] = Counter()
+
     with path.open("rb") as source:
         # Nessus exports do not require DTDs. Reject declarations before parsing.
         tail = b""
@@ -62,9 +71,20 @@ def parse_scan(path: Path, groups: dict[str, tuple[str, ...]]) -> Scan:
                 name = element.get("name", "").strip()
                 if not name:
                     raise ValueError("ReportHost is missing its name")
-                if name in scan.hosts:
-                    raise ValueError(f"Duplicate ReportHost {name!r}; split repeated scan reports into separate files")
                 props = {tag.get("name"): (tag.text or "").strip() for tag in element.findall("./HostProperties/tag")}
+                keys = {(item.get("pluginID", ""), item.get("port", ""), item.get("protocol", "")) for item in element.findall("ReportItem")}
+                origin = (len(scan.report_names), hashlib.sha256(repr(sorted(props.items(), key=repr)).encode()).digest())
+                continuation = name in scan.hosts
+                if continuation:
+                    # A repeated name is the same scan split across entries only if it is in the same
+                    # Report with identical host properties and no repeated finding; otherwise it is
+                    # a separate scan and is rejected.
+                    if origin != origins[name] or not keys or not keys.isdisjoint(finding_keys[name]):
+                        raise ValueError(f"Duplicate ReportHost {name!r}; split repeated scan reports into separate files")
+                    finding_keys[name] |= keys
+                    merged[name] += 1
+                else:
+                    origins[name], finding_keys[name] = origin, keys
                 aliases = tuple(sorted({name} | {props[k] for k in ("host-ip", "host-fqdn", "hostname", "netbios-name") if props.get(k)}))
                 host_groups = tuple(sorted(g for g, patterns in groups.items()
                                            if any(fnmatch.fnmatchcase(alias.casefold(), pattern.casefold()) for alias in aliases for pattern in patterns)))
@@ -98,11 +118,16 @@ def parse_scan(path: Path, groups: dict[str, tuple[str, ...]]) -> Scan:
                         solution=shared(value("solution")), packages=packages, output=shared(output),
                         port=item.get("port", ""), protocol=item.get("protocol", ""), service=item.get("svc_name", ""),
                         packages_complete=packages_complete))
-                scan_date, scan_date_utc = parse_scan_date(props)
-                if scan_date is None and (props.get("HOST_START") or props.get("HOST_START_TIMESTAMP")):
-                    scan.warnings.append(f"{name}: scan start date could not be parsed")
-                scan.hosts[name] = Host(name, name, aliases, props.get("operating-system", ""), host_groups,
-                                       credentialed, scan_date, scan_date_utc)
+                if continuation:
+                    # Only a chunk that resolves the credentialed status can change the host record.
+                    if scan.hosts[name].credentialed == "unknown":
+                        scan.hosts[name] = replace(scan.hosts[name], credentialed=credentialed)
+                else:
+                    scan_date, scan_date_utc = parse_scan_date(props)
+                    if scan_date is None and (props.get("HOST_START") or props.get("HOST_START_TIMESTAMP")):
+                        scan.warnings.append(f"{name}: scan start date could not be parsed")
+                    scan.hosts[name] = Host(name, name, aliases, props.get("operating-system", ""), host_groups,
+                                           credentialed, scan_date, scan_date_utc)
                 # Drop the completed host, including its large software inventory XML.
                 stack[-2].remove(element)
                 element.clear()
@@ -110,6 +135,9 @@ def parse_scan(path: Path, groups: dict[str, tuple[str, ...]]) -> Scan:
                 stack[-2].remove(element)
                 element.clear()
             stack.pop()
+    if merged:
+        scan.warnings.append(f"Merged {sum(merged.values())} additional ReportHost entries into {len(merged)} hosts: "
+                             "entries had identical host properties and no repeated findings")
     if not scan.report_names:
         raise ValueError("The export contains no Report element")
     if not scan.hosts:

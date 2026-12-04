@@ -194,6 +194,43 @@ class ReportingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "DTD"):
             parse_scan(self.path, {})
 
+    def test_host_split_across_report_host_entries_is_merged(self):
+        split = self.scan(host("node-a", item(900001)) + host("node-b", item(900001))
+                          + host("node-a", item(900002)) + host("node-a", item(900003)))
+        self.assertEqual(list(split.hosts), ["node-a", "node-b"])
+        self.assertEqual([(f.host_key, f.plugin_id) for f in split.findings],
+                         [("node-a", 900001), ("node-b", 900001), ("node-a", 900002), ("node-a", 900003)])
+        self.assertEqual(split.warnings, ["Merged 2 additional ReportHost entries into 1 hosts: "
+                                          "entries had identical host properties and no repeated findings"])
+        whole = self.scan(host("node-a", item(900001) + item(900002) + item(900003)))
+        self.assertEqual(split.hosts["node-a"], whole.hosts["node-a"])
+        self.assertEqual([f for f in split.findings if f.host_key == "node-a"], whole.findings)
+
+    def test_merged_entries_keep_credentialed_status_from_any_entry(self):
+        for label, first, second, expected in (
+                ("later entry", item(900001), item(19506, 0, cves=(), output="Credentialed checks : yes\n"), "yes"),
+                ("earlier entry", item(19506, 0, cves=(), output="Credentialed checks : no\n"), item(900001), "no")):
+            with self.subTest(label):
+                scan = self.scan(host("node-a", first) + host("node-a", second))
+                self.assertEqual(scan.hosts["node-a"].credentialed, expected)
+
+    def test_repeated_host_entries_that_are_not_one_split_scan_are_rejected(self):
+        cases = {
+            "repeated finding": host("node-a", item(900001)) + host("node-a", item(900001)),
+            "different host properties": host("node-a", item(900001))
+                                         + host("node-a", item(900002)).replace("Example Linux 10", "Example Linux 11"),
+            "entry without findings": host("node-a", item(900001)) + host("node-a", ""),
+        }
+        for label, hosts in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "Duplicate ReportHost"):
+                self.scan(hosts)
+        self.path.write_text('<NessusClientData_v2>'
+                             f'<Report name="First scan">{host("node-a", item(900001))}</Report>'
+                             f'<Report name="Second scan">{host("node-a", item(900002))}</Report>'
+                             '</NessusClientData_v2>', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Duplicate ReportHost"):
+            parse_scan(self.path, {})
+
     def test_empty_scan_is_reportable_with_warning(self):
         scan = self.scan("")
         self.assertEqual(scan.findings, [])

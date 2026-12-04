@@ -318,8 +318,11 @@ and HTML views with `--include-plugin-output`.
 XML is processed one host at a time, and repeated text is shared in memory.
 Normalized findings and output strings are held in memory, so memory usage still
 grows with scan size. Files containing DTD/entity declarations are rejected.
-Repeated `ReportHost` names in one input are rejected rather than silently merging
-separate scans or assessments.
+Some Nessus exports split one host's findings across several `ReportHost` entries.
+Entries with the same name are merged, with a warning, only when they are in the
+same `Report`, have identical host properties, and share no finding (plugin ID,
+port, and protocol). Any other repeated `ReportHost` name is rejected rather than
+silently merging separate scans or assessments.
 
 Planned follow-on work includes broader package-output support, richer HTML
 filtering and distribution summaries, and CSV export. Slack message formatting
